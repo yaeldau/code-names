@@ -122,19 +122,19 @@ export default function EndGameFeedback() {
                 sending && !isSending ? 'opacity-50' : '',
               ].join(' ')}
             >
-              <span aria-hidden="true" className="text-2xl leading-none">{r.emoji}</span>
+              <span aria-hidden="true" className="text-[30px] leading-none">{r.emoji}</span>
               <span className="text-xs font-semibold text-ink sm:text-sm">{isSending ? 'שולח…' : r.label}</span>
             </button>
           )
         })}
       </div>
 
-      {!issueOpen && <p className="mt-2.5 text-center text-xs text-ink-faint">המשוב שלכם עוזר לנו להשתפר 💙</p>}
+      {!issueOpen && <p className="mt-2.5 text-center text-xs text-ink-soft">המשוב שלכם עוזר לנו להשתפר 💙</p>}
 
       {issueOpen && (
         <div className="mt-3 border-t border-border pt-3" aria-labelledby={issueHeadingId} role="group">
           <h3 id={issueHeadingId} className="text-sm font-bold text-navy">מה הפריע לכם?</h3>
-          <p className="mt-0.5 text-xs text-ink-faint">אפשר לבחור יותר מתשובה אחת, או לדלג.</p>
+          <p className="mt-0.5 text-xs text-ink-soft">אפשר לבחור יותר מתשובה אחת, או לדלג.</p>
           <div className="mt-2.5 flex flex-wrap gap-2">
             {REASONS.map((r) => {
               const on = reasons.includes(r.value)
@@ -169,7 +169,7 @@ export default function EndGameFeedback() {
             disabled={sending}
             className="mt-1.5 w-full resize-y rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:outline-none focus:ring-2 focus:ring-navy/15 focus:border-navy/30"
           />
-          <p id={noticeId} className="mt-1 text-[11px] text-ink-faint">נא לא לכלול פרטים אישיים במשוב.</p>
+          <p id={noticeId} className="mt-1 text-xs text-ink-soft">נא לא לכלול פרטים אישיים במשוב.</p>
           <button
             type="button"
             onClick={() => void submit('issue')}
@@ -182,7 +182,7 @@ export default function EndGameFeedback() {
       )}
 
       {error && (
-        <div role="alert" className="mt-3 flex items-center justify-between gap-3 rounded-xl bg-game-red-tint px-3 py-2 text-xs text-game-red">
+        <div role="alert" className="mt-3 flex items-center justify-between gap-3 rounded-xl bg-game-red-tint px-3 py-2 text-xs text-[#B42318]">
           <span>{error}</span>
           {lastAttempt && (
             <button

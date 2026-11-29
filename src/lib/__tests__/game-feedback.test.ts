@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildFeedbackPayload, cleanComment, contentKey, parseGameFeedback, MAX_COMMENT_LENGTH } from '@/lib/game-feedback'
 import { handleGameFeedback, readBodyLimited } from '@/lib/game-feedback-server'
-import { clearFeedbackComment, parsePage, parseRange, parseSummary, percentOf } from '@/lib/admin/feedback'
+import { clearFeedbackComment, parsePage, parseRange, parseSummary, percentOf, reasonShare } from '@/lib/admin/feedback'
 
 const ID = '11111111-2222-4333-8444-555555555555'
 const ok = { id: ID, rating: 'great' }
@@ -110,6 +110,14 @@ describe('admin helpers', () => {
     expect(percentOf(0, 0)).toBe('—')
     expect(parseRange('7')).toBe('7'); expect(parseRange('x')).toBe('30'); expect(parseRange(undefined)).toBe('30')
     expect(parsePage('3')).toBe(3); expect(parsePage('-1')).toBe(1); expect(parsePage('1e9')).toBe(1)
+  })
+  it('reason bars use the number of "issue" submissions as the denominator; zero is safe', () => {
+    expect(reasonShare(2, 4)).toBe(50)
+    expect(reasonShare(4, 4)).toBe(100)
+    expect(reasonShare(0, 4)).toBe(0)
+    expect(reasonShare(0, 0)).toBe(0)
+    expect(reasonShare(3, 0)).toBe(0)
+    expect(reasonShare(5, 4)).toBe(100) // clamped, never overflows the track
   })
 })
 

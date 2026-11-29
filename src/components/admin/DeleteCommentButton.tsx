@@ -41,7 +41,7 @@ export default function DeleteCommentButton({ id }: { id: string }) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="text-[11px] text-ink-faint underline-offset-2 hover:text-game-red hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-navy/30 rounded"
+        className="text-xs text-ink-soft underline underline-offset-2 decoration-ink-soft/40 hover:text-[#B42318] hover:decoration-current focus:outline-none focus-visible:ring-2 focus-visible:ring-navy/30 rounded"
       >
         מחיקת תגובה
       </button>
@@ -49,10 +49,10 @@ export default function DeleteCommentButton({ id }: { id: string }) {
   }
 
   return (
-    <div role="alertdialog" aria-labelledby={headingId} className="mt-2 rounded-xl border border-game-red/25 bg-game-red-tint/50 px-3 py-2.5">
+    <div role="alertdialog" aria-labelledby={headingId} className="mt-2 rounded-xl border border-game-red/25 bg-game-red-tint/40 px-3 py-2.5">
       <p id={headingId} className="text-xs font-bold text-ink">מחיקת תגובה</p>
       <p className="mt-0.5 text-xs text-ink-soft">התגובה הכתובה תימחק, אך הדירוג והסיבות שנבחרו יישארו בסטטיסטיקה.</p>
-      {error && <p role="alert" className="mt-1.5 text-xs text-game-red">{error}</p>}
+      {error && <p role="alert" className="mt-1.5 text-xs font-semibold text-[#B42318]">{error}</p>}
       <div className="mt-2 flex gap-2">
         <button
           ref={cancelRef}
@@ -67,7 +67,7 @@ export default function DeleteCommentButton({ id }: { id: string }) {
           type="button"
           onClick={confirmDelete}
           disabled={pending}
-          className="rounded-lg bg-game-red px-3 py-1 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-game-red/40"
+          className="rounded-lg bg-game-red-dark px-3 py-1 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-game-red/40"
         >
           {pending ? 'מוחק…' : 'מחיקה'}
         </button>

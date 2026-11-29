@@ -55,6 +55,12 @@ export function parseSummary(raw: unknown): FeedbackSummary | null {
 }
 
 /** Percent of submitted feedback (never of players or games); one decimal. */
+/** Bar width (0–100) for a reason: share of "issue" submissions that selected it. 0 when there are none. */
+export function reasonShare(count: number, issueTotal: number): number {
+  if (!(issueTotal > 0) || !(count > 0)) return 0
+  return Math.min(100, (count / issueTotal) * 100)
+}
+
 export function percentOf(part: number, total: number): string {
   if (total === 0) return '—'
   return `${Math.round((part / total) * 1000) / 10}%`
