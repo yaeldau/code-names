@@ -29,6 +29,13 @@ export default async function AdminDashboardPage({ searchParams }: AdminDashboar
           פעילות חיה — מי באתר עכשיו ←
         </Link>
 
+        <Link
+          href="/admin/feedback"
+          className="rounded-2xl border border-border bg-surface px-4 py-3 text-sm font-semibold text-navy hover:bg-bg transition-colors"
+        >
+          משוב בסוף משחק ←
+        </Link>
+
         {/* Exact DB counts, independent of the paginated list below — game
             history is retained intentionally, not a short-lived snapshot. */}
         <div className="grid grid-cols-3 gap-3 text-center">

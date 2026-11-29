@@ -8,6 +8,7 @@ import { startNewGame } from '@/app/actions'
 import GameCard from './GameCard'
 import CluePanel from './CluePanel'
 import SharePanel from './SharePanel'
+import EndGameFeedback from './EndGameFeedback'
 import { deriveGameUpdates } from '@/lib/game-logic'
 import { setGameFeedbackContext } from '@/lib/game-feedback-context'
 import {
@@ -101,6 +102,9 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
   // Bumped when a user action starts — lets resync discard snapshots that predate it.
   const actionEpoch = useRef(0)
   const schedulerRef = useRef<ResyncScheduler | null>(null)
+
+  // Whether this game was already finished when the page loaded (see showFeedback).
+  const [finishedOnLoad] = useState(initialGame.status === 'finished')
 
   // Supabase channel ref — needed to send broadcasts from outside the useEffect
   const channelRef = useRef<RealtimeChannel | null>(null)
@@ -542,6 +546,10 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
 
   const sorted = [...cards].sort((a, b) => a.position - b.position)
   const isFinished = game.status === 'finished'
+  // End-of-game feedback is offered only to tabs that saw this game finish —
+  // not when an already-finished game is opened later (no repeated prompts, and
+  // no identifiers needed to avoid them).
+  const showFeedback = !finishedOnLoad
 
   return (
     <div className="flex flex-col gap-3">
@@ -620,6 +628,9 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
           {endTurnPending ? 'מעביר תור...' : 'סיים תור'}
         </button>
       )}
+
+      {/* ── Optional end-of-game feedback (never blocks anything above) ── */}
+      {isFinished && showFeedback && <EndGameFeedback />}
 
       {syncNotice && (
         <p role="status" className="text-center text-xs font-medium text-game-red">
