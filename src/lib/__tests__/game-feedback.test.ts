@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildFeedbackPayload, cleanComment, contentKey, parseGameFeedback, MAX_COMMENT_LENGTH } from '@/lib/game-feedback'
-import { handleGameFeedback } from '@/lib/game-feedback-server'
-import { parsePage, parseRange, parseSummary, percentOf } from '@/lib/admin/feedback'
+import { handleGameFeedback, readBodyLimited } from '@/lib/game-feedback-server'
+import { clearFeedbackComment, parsePage, parseRange, parseSummary, percentOf } from '@/lib/admin/feedback'
 
 const ID = '11111111-2222-4333-8444-555555555555'
 const ok = { id: ID, rating: 'great' }
@@ -79,6 +79,27 @@ describe('handleGameFeedback — status mapping, nothing sensitive in responses'
   })
 })
 
+describe('readBodyLimited — the 2 KB cap applies to the bytes actually sent', () => {
+  const stream = (parts: string[]) => {
+    let pulls = 0
+    const s = new ReadableStream<Uint8Array>({
+      pull(c) { if (pulls < parts.length) c.enqueue(new TextEncoder().encode(parts[pulls++])); else c.close() },
+    })
+    return { s, pulls: () => pulls }
+  }
+  it('returns the text under the limit (multibyte-safe across chunks)', async () => {
+    const heb = new TextEncoder().encode('שלום')
+    const s = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(heb.slice(0, 3)); c.enqueue(heb.slice(3)); c.close() } })
+    expect(await readBodyLimited(s)).toBe('שלום')
+    expect(await readBodyLimited(null)).toBe('')
+  })
+  it('stops reading once past the limit, without a Content-Length (chunked)', async () => {
+    const { s, pulls } = stream(Array(100).fill('x'.repeat(1000)))
+    expect(await readBodyLimited(s)).toBeNull()
+    expect(pulls()).toBeLessThanOrEqual(4) // never buffers the whole 100 KB
+  })
+})
+
 describe('admin helpers', () => {
   it('summary parsing, percentages of submitted feedback, safe query params', () => {
     const s = parseSummary({ total: 4, great: 2, nice: 1, issue: 1, comments: 1, reasons: { words: 1, mobile: 3 } })!
@@ -92,6 +113,23 @@ describe('admin helpers', () => {
   })
 })
 
+describe('admin comment deletion (unit)', () => {
+  it('never touches the database without an authorized session or with a malformed id', async () => {
+    const rpc = vi.fn()
+    const service = { rpc } as unknown as SupabaseClient
+    expect(await clearFeedbackComment({ service, id: ID, authorized: false })).toEqual({ ok: false, error: 'unauthorized' })
+    expect(await clearFeedbackComment({ service, id: "x' OR 1=1", authorized: true })).toEqual({ ok: false, error: 'invalid' })
+    expect(rpc).not.toHaveBeenCalled()
+  })
+  it('database errors are failures (never shown as success); repeats/not-found are harmless successes', async () => {
+    const mk = (r: object) => ({ rpc: vi.fn(async () => r) }) as unknown as SupabaseClient
+    expect(await clearFeedbackComment({ service: mk({ data: null, error: { code: '57014' } }), id: ID, authorized: true })).toEqual({ ok: false, error: 'failed' })
+    for (const data of ['cleared', 'already_cleared', 'not_found']) {
+      expect(await clearFeedbackComment({ service: mk({ data, error: null }), id: ID, authorized: true })).toEqual({ ok: true })
+    }
+  })
+})
+
 describe('privacy guards (static)', () => {
   const read = (p: string) => readFileSync(path.resolve(__dirname, '../..', p), 'utf8')
   it('the endpoint never reads IP, cookies or request headers beyond content-length', () => {
@@ -101,6 +139,13 @@ describe('privacy guards (static)', () => {
   it('the player-facing component uses no browser storage, cookies, beacons or timers', () => {
     const src = read('components/game/EndGameFeedback.tsx')
     expect(src).not.toMatch(/localStorage|sessionStorage|document\.cookie|sendBeacon|keepalive|setInterval|autoFocus|pagehide|beforeunload/)
+  })
+  it('the delete Server Action verifies the admin session itself; the UI uses no browser dialog', () => {
+    expect(read('app/admin/feedback/actions.ts')).toMatch(/verifyAdminSession\(session\)/)
+    expect(read('components/admin/DeleteCommentButton.tsx')).not.toMatch(/window\.confirm|confirm\(|alert\(/)
+  })
+  it('the comment field carries the personal-information notice', () => {
+    expect(read('components/game/EndGameFeedback.tsx')).toMatch(/נא לא לכלול פרטים אישיים במשוב\./)
   })
   it('the component is rendered only for finished games that finished during this page view', () => {
     const board = read('components/game/GameBoard.tsx')

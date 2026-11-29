@@ -30,6 +30,7 @@ export default function EndGameFeedback() {
   const headingId = useId()
   const issueHeadingId = useId()
   const commentId = useId()
+  const noticeId = useId()
   const [phase, setPhase] = useState<Phase>('choose')
   const [selected, setSelected] = useState<FeedbackRating | null>(null)
   const [issueOpen, setIssueOpen] = useState(false)
@@ -164,9 +165,11 @@ export default function EndGameFeedback() {
             onChange={(e) => setComment(e.target.value)}
             maxLength={MAX_COMMENT_LENGTH}
             rows={2}
+            aria-describedby={noticeId}
             disabled={sending}
             className="mt-1.5 w-full resize-y rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:outline-none focus:ring-2 focus:ring-navy/15 focus:border-navy/30"
           />
+          <p id={noticeId} className="mt-1 text-[11px] text-ink-faint">נא לא לכלול פרטים אישיים במשוב.</p>
           <button
             type="button"
             onClick={() => void submit('issue')}

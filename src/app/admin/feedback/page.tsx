@@ -2,6 +2,7 @@ import type { Metadata } from 'next'
 import Link from 'next/link'
 import { createClient } from '@supabase/supabase-js'
 import AdminHeader from '@/components/admin/AdminHeader'
+import DeleteCommentButton from '@/components/admin/DeleteCommentButton'
 import { RATINGS, REASONS } from '@/lib/game-feedback'
 import { jerusalemDateTime } from '@/lib/admin/datetime'
 import { FEEDBACK_RANGES, getFeedbackPage, parsePage, parseRange, percentOf } from '@/lib/admin/feedback'
@@ -111,16 +112,19 @@ export default async function AdminFeedbackPage({ searchParams }: { searchParams
                   <p className="text-sm text-ink-faint">אין הערות בטווח הזה.</p>
                 ) : (
                   <ul className="flex flex-col gap-2">
-                    {result.comments.map((c, i) => {
+                    {result.comments.map((c) => {
                       const dt = jerusalemDateTime(c.createdAt)
                       return (
-                        <li key={`${c.createdAt}-${i}`} className="rounded-2xl border border-border bg-surface px-4 py-3">
+                        <li key={c.id} className="rounded-2xl border border-border bg-surface px-4 py-3">
                           {/* Plain text: React escapes it — never rendered as HTML. */}
                           <p className="whitespace-pre-wrap break-words text-sm text-ink" dir="auto">{c.comment}</p>
-                          <p className="mt-1.5 text-[11px] text-ink-faint">
-                            {dt ? `${dt.date} · בסביבות ${dt.time}` : '—'}
-                            {c.reasons.length > 0 && ` · ${c.reasons.map((r) => REASON_LABEL[r] ?? r).join(', ')}`}
-                          </p>
+                          <div className="mt-1.5 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                            <p className="text-[11px] text-ink-faint">
+                              {dt ? `${dt.date} · בסביבות ${dt.time}` : '—'}
+                              {c.reasons.length > 0 && ` · ${c.reasons.map((r) => REASON_LABEL[r] ?? r).join(', ')}`}
+                            </p>
+                            <DeleteCommentButton id={c.id} />
+                          </div>
                         </li>
                       )
                     })}
@@ -133,7 +137,7 @@ export default async function AdminFeedbackPage({ searchParams }: { searchParams
                     {result.page < result.totalPages ? <Link href={href(range, result.page + 1)} className="text-navy hover:opacity-70">ישנות יותר ←</Link> : <span />}
                   </div>
                 )}
-                <p className="text-[11px] text-ink-faint">הזמן מעוגל לשעה. ההערות נשמרות עד שימחקו ידנית.</p>
+                <p className="text-[11px] text-ink-faint">הזמן מעוגל לשעה. ההערות נשמרות עד שמוחקים אותן כאן; מחיקה מנקה את הטקסט מהמסד, והדירוג והסיבות נשארים.</p>
               </section>
             </>
           )
