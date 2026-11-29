@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { parsePresencePayload } from './shared'
+import { HEARTBEAT_PAGES, parsePresencePayload } from './shared'
 
 /**
  * /api/presence core (D1/E1). Framework-free so it can be exercised against a
@@ -57,6 +57,10 @@ export async function handleHeartbeat(opts: {
   }
   const payload = parsePresencePayload(parsed)
   if (!payload) return { status: 400, body: { error: 'bad_request' } }
+  // Hybrid presence: game pages are counted passively (migration 013) and must
+  // never send heartbeats. Rejected before any database work; 400 makes a
+  // misbehaving beacon stop for the rest of its page load.
+  if (!HEARTBEAT_PAGES.includes(payload.page)) return { status: 400, body: { error: 'game_pages_not_tracked' } }
 
   const { data, error } = await opts.service.rpc('analytics_heartbeat', {
     p_tab: payload.tabId,

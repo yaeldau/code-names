@@ -3,10 +3,13 @@ import type { GameStatus, Team } from '@/types/game'
 import { ONLINE_THRESHOLD_SECONDS } from '@/lib/presence/shared'
 
 /**
- * Live dashboard data for /admin/live (E1). Read with the service role through
- * analytics_dashboard() — counts and per-game aggregates only. There are no
- * visitor identifiers anywhere: live numbers count open tabs, history counts
- * visits (tab sessions) — never unique people.
+ * Heartbeat part of /admin/live (D1/E1, hybrid): tabs on NON-GAME pages, read
+ * with the service role through analytics_dashboard() — counts only. Game rooms
+ * come from the passive room query (see rooms.ts); the heartbeat never
+ * reports from game pages, so its room fields stay empty and aren't shown.
+ * There are no visitor identifiers anywhere: live numbers count open tabs and
+ * "visits" count tab sessions first seen on a non-game page — never people.
+ * Queried only when the heartbeat flag is on.
  */
 
 export interface LiveRoom {
@@ -45,7 +48,7 @@ export interface LiveSnapshot {
 }
 
 export type LiveResult =
-  | { state: 'ok'; data: LiveSnapshot; gamesNotFinished: number | null }
+  | { state: 'ok'; data: LiveSnapshot }
   /** The analytics migration isn't applied here yet. */
   | { state: 'unavailable' }
   /** Query failed — must be shown as an error, never as zeros. */
@@ -81,10 +84,13 @@ export function parseLiveSnapshot(raw: unknown): LiveSnapshot | null {
 }
 
 export async function getLiveSnapshot(service: SupabaseClient): Promise<LiveResult> {
-  const [dash, games] = await Promise.all([
-    service.rpc('analytics_dashboard', { p_online_seconds: ONLINE_THRESHOLD_SECONDS }),
-    service.from('games').select('id', { count: 'exact', head: true }).neq('status', 'finished'),
-  ])
+  let dash: { data: unknown; error: { code?: string } | null }
+  try {
+    dash = await service.rpc('analytics_dashboard', { p_online_seconds: ONLINE_THRESHOLD_SECONDS })
+  } catch {
+    console.error('[admin] live dashboard query threw')
+    return { state: 'error' }
+  }
   if (dash.error) {
     // PGRST202: function not found (migration not applied in this environment).
     if (dash.error.code === 'PGRST202' || dash.error.code === '42883') return { state: 'unavailable' }
@@ -96,7 +102,7 @@ export async function getLiveSnapshot(service: SupabaseClient): Promise<LiveResu
     console.error('[admin] live dashboard returned an unexpected shape')
     return { state: 'error' }
   }
-  return { state: 'ok', data, gamesNotFinished: games.error ? null : games.count ?? null }
+  return { state: 'ok', data }
 }
 
 /** Freshness of a snapshot as seen by the browser. */

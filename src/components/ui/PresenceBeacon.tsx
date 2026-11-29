@@ -7,8 +7,10 @@ import { newClueId } from '@/lib/clue-submit'
 import type { PresencePayload } from '@/lib/presence/shared'
 
 /**
- * Anonymous presence heartbeat (D1/E1). Rendered once in the root layout only
- * when NEXT_PUBLIC_PRESENCE_ENABLED=true. Renders nothing.
+ * Anonymous presence heartbeat (D1/E1, hybrid). Rendered once in the root
+ * layout only when NEXT_PUBLIC_PRESENCE_ENABLED=true. Renders nothing. Reports
+ * from non-game pages only; on game pages it sends nothing and runs no timer
+ * (those are counted passively from the gameplay Realtime connection).
  *
  * One controller per page load, held at module level: React Strict Mode's
  * double effects and re-renders can never create a second timer or tab id.
@@ -65,7 +67,7 @@ export default function PresenceBeacon() {
     const onVisibility = () => c.setVisible(document.visibilityState !== 'hidden')
     const onOnline = () => c.online()
     const onPageHide = () => c.pageHide()
-    const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) c.setVisible(true) }
+    const onPageShow = (e: PageTransitionEvent) => { if (e.persisted) c.pageShow() }
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('online', onOnline)
     window.addEventListener('pagehide', onPageHide)

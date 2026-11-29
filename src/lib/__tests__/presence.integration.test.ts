@@ -58,7 +58,6 @@ describeIntegration('D1/E1 presence — local Supabase', () => {
     if (r.state !== 'ok') throw new Error(`dashboard ${r.state}`)
     return r.data
   }
-  const room = (s: LiveSnapshot, code: string) => s.rooms.find((r) => r.code === code)
   const rowOf = async (tabId: string) =>
     (await service.from('analytics_presence').select('*').eq('tab_id', tabId).maybeSingle()).data
 
@@ -89,45 +88,30 @@ describeIntegration('D1/E1 presence — local Supabase', () => {
     expect(Object.keys(data!).sort()).toEqual(['beats', 'day', 'room_entries', 'slot', 'visits'])
   })
 
-  // ── Occupancy ─────────────────────────────────────────────────────────────
+  // ── Hybrid: game pages are passive-only ───────────────────────────────────
 
-  it('two tabs in a room = 2 tabs; entering and moving between rooms counts room entries', async () => {
-    const g1 = await newGame()
-    const g2 = await newGame()
+  it('game-page heartbeats are rejected before the database: no row, no counter, no budget used', async () => {
+    const code = await newGame()
     const before = await snap()
-    const t1 = uuid()
-    await beat(at(t1, 'game', g1))
-    await beat(at(uuid(), 'game', g1, false))
-    let s = await snap()
-    expect(room(s, g1)).toMatchObject({ tabs: 2, visible_tabs: 1 })
-    expect(s.tabs_in_games).toBe(before.tabs_in_games + 2)
-    await beat(at(t1, 'game', g2)) // same tab moves to another game
-    s = await snap()
-    expect(room(s, g1)).toMatchObject({ tabs: 1 })
-    expect(room(s, g2)).toMatchObject({ tabs: 1 })
-    expect(s.room_entries_today).toBe(before.room_entries_today + 3)
-    await beat(at(t1, 'game', g2, false)) // only visibility changed: no new entry
-    expect((await snap()).room_entries_today).toBe(before.room_entries_today + 3)
+    const tab = uuid()
+    for (const body of [at(tab, 'game', code), { ...at(tab, 'game', code), leave: true }, at(uuid(), 'game', 'ZZZZZZ')]) {
+      expect(await beat(body)).toEqual({ status: 400, body: { error: 'game_pages_not_tracked' } })
+    }
+    expect(await rowOf(tab)).toBeNull()
+    const after = await snap()
+    expect(after.beats_today).toBe(before.beats_today)
+    expect(after.visits_today).toBe(before.visits_today)
+    expect(after.tabs_in_games).toBe(0)
   })
 
   it('a stale heartbeat drops out of the live counts; the next heartbeat restores it', async () => {
-    const code = await newGame()
     const tab = uuid()
-    await beat(at(tab, 'game', code))
+    await beat(at(tab, 'how_to_play'))
+    const online = (await snap()).tabs_online
     await service.from('analytics_presence').update({ last_seen: new Date(Date.now() - 300_000).toISOString() }).eq('tab_id', tab)
-    expect(room(await snap(), code)).toBeUndefined()
-    await beat(at(tab, 'game', code))
-    expect(room(await snap(), code)).toMatchObject({ tabs: 1 })
-  })
-
-  it('a finished game can have viewers without counting as a game in progress', async () => {
-    const code = await newGame('finished')
-    const before = await snap()
-    await beat(at(uuid(), 'game', code))
-    const after = await snap()
-    expect(room(after, code)).toMatchObject({ status: 'finished', tabs: 1 })
-    expect(after.occupied_rooms).toBe(before.occupied_rooms + 1)
-    expect(after.occupied_rooms_in_progress).toBe(before.occupied_rooms_in_progress)
+    expect((await snap()).tabs_online).toBe(online - 1)
+    await beat(at(tab, 'how_to_play'))
+    expect((await snap()).tabs_online).toBe(online)
   })
 
   it('games created today/7d/30d come from the games table', async () => {
@@ -151,40 +135,38 @@ describeIntegration('D1/E1 presence — local Supabase', () => {
   })
 
   it('leave racing a regular beat (both in flight at navigation) always ends as left — 20 rounds', async () => {
-    const code = await newGame()
     for (let i = 0; i < 20; i++) {
       const tab = uuid()
-      await beat(at(tab, 'game', code))
+      await beat(at(tab, 'home'))
       await new Promise((r) => setTimeout(r, 5_100 / 20))
-      await Promise.all([beat({ ...at(tab, 'game', code), leave: true }), beat(at(tab, 'game', code, false))])
+      await Promise.all([beat({ ...at(tab, 'home'), leave: true }), beat(at(tab, 'home', null, false))])
       expect((await rowOf(tab))?.left_at, `round ${i}`).not.toBeNull()
     }
-    expect(room(await snap(), code)).toBeUndefined()
-  })
+  }, 60_000)
 
   it('a leave that overtakes the tab’s first beat wins, and no visit is counted', async () => {
-    const code = await newGame()
     const tab = uuid()
-    const before = (await snap()).visits_today
-    await beat({ ...at(tab, 'game', code), leave: true })
-    expect((await beat(at(tab, 'game', code))).body).toEqual({ status: 'left' })
-    expect(room(await snap(), code)).toBeUndefined()
-    expect((await snap()).visits_today).toBe(before)
+    const before = await snap()
+    await beat({ ...at(tab, 'home'), leave: true })
+    expect((await beat(at(tab, 'home'))).body).toEqual({ status: 'left' })
+    const after = await snap()
+    expect(after.tabs_online).toBe(before.tabs_online)
+    expect(after.visits_today).toBe(before.visits_today)
   })
 
-  it('a beat already in flight when the tab closed cannot resurrect it; a later one (bfcache restore) can', async () => {
-    const code = await newGame()
+  it('a beat already in flight when the tab closed cannot resurrect it; a later one (bfcache restore / back from a game) can', async () => {
     const tab = uuid()
-    await beat(at(tab, 'game', code))
-    await beat({ ...at(tab, 'game', code), leave: true })
-    expect((await beat(at(tab, 'game', code))).body).toEqual({ status: 'left' })
-    expect(room(await snap(), code)).toBeUndefined()
+    await beat(at(tab, 'home'))
+    const online = (await snap()).tabs_online
+    await beat({ ...at(tab, 'home'), leave: true })
+    expect((await beat(at(tab, 'home'))).body).toEqual({ status: 'left' })
+    expect((await snap()).tabs_online).toBe(online - 1)
     await service.from('analytics_presence').update({ left_at: new Date(Date.now() - 10_000).toISOString() }).eq('tab_id', tab)
     const visits = (await snap()).visits_today
-    expect((await beat(at(tab, 'game', code))).body).toEqual({ status: 'ok' })
+    expect((await beat(at(tab, 'home'))).body).toEqual({ status: 'ok' })
     const s = await snap()
-    expect(room(s, code)).toMatchObject({ tabs: 1 })
-    expect(s.visits_today).toBe(visits) // restored page, not a new visit
+    expect(s.tabs_online).toBe(online)
+    expect(s.visits_today).toBe(visits) // same tab coming back, not a new page load
   })
 
   // ── Retention ─────────────────────────────────────────────────────────────
@@ -247,7 +229,7 @@ describeIntegration('D1/E1 presence — local Supabase', () => {
       expect(r.error?.code, t).toBe('42501')
       expect(r.data).toBeNull()
     }
-    expect((await anon.rpc('analytics_dashboard', { p_online_seconds: 120 })).error).not.toBeNull()
+    expect((await anon.rpc('analytics_dashboard', { p_online_seconds: 210 })).error).not.toBeNull()
     expect((await anon.rpc('analytics_cleanup')).error).not.toBeNull()
     const h = await anon.rpc('analytics_heartbeat', { p_tab: uuid(), p_page: 'home', p_game_code: null, p_visible: true, p_ip_bucket: bucket() })
     expect(h.error).not.toBeNull()
@@ -272,19 +254,17 @@ describeIntegration('D1/E1 presence — local Supabase', () => {
   })
 
   it('concurrent first beats of one tab create one row and count exactly one visit', async () => {
-    const code = await newGame()
     const before = await snap()
     const tab = uuid()
-    const results = await Promise.all(Array.from({ length: 10 }, () => beat(at(tab, 'game', code))))
+    const results = await Promise.all(Array.from({ length: 10 }, () => beat(at(tab, 'other'))))
     expect(results.every((r) => r.status === 200)).toBe(true)
     const { count } = await service.from('analytics_presence').select('tab_id', { count: 'exact', head: true }).eq('tab_id', tab)
     expect(count).toBe(1)
     const after = await snap()
     expect(after.visits_today).toBe(before.visits_today + 1)
-    expect(after.room_entries_today).toBe(before.room_entries_today + 1)
   })
 
-  it('malformed bodies / game codes / buckets are rejected; an unknown code is recorded as "other"', async () => {
+  it('malformed bodies / game codes / buckets are rejected', async () => {
     for (const bad of [
       'not json', JSON.stringify({ tabId: 'x', page: 'home', visible: true }),
       JSON.stringify({ tabId: uuid(), page: 'game', gameCode: "x'); drop", visible: true }),
@@ -294,9 +274,6 @@ describeIntegration('D1/E1 presence — local Supabase', () => {
       expect([400, 413]).toContain((await handleHeartbeat({ service, rawBody: bad, ipBucket: bucket() })).status)
     }
     expect((await handleHeartbeat({ service, rawBody: JSON.stringify(at(uuid(), 'home')), ipBucket: 'not-a-hash' })).status).toBe(400)
-    const tab = uuid()
-    await beat(at(tab, 'game', 'ZZZZZZ'))
-    expect(await rowOf(tab)).toMatchObject({ page: 'other', game_id: null })
   })
 
   it('abuse bounds: unchanged beats within 5 s are not written; new tab ids are rate-limited per IP bucket', async () => {
