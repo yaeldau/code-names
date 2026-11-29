@@ -15,7 +15,7 @@ function isControlCodePoint(code: number): boolean {
   return code === 127
 }
 
-function stripControlChars(input: string): string {
+export function stripControlChars(input: string): string {
   let result = ''
   for (const ch of input) {
     if (!isControlCodePoint(ch.codePointAt(0) ?? 0)) result += ch
