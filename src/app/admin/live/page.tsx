@@ -7,6 +7,7 @@ import GameStatusBadge from '@/components/admin/GameStatusBadge'
 import { getLiveSnapshot } from '@/lib/admin/live'
 import { getRoomsSnapshot } from '@/lib/admin/rooms'
 import { buildActivity, metricText, type Metric, type Range } from '@/lib/admin/activity'
+import { jerusalemDateTime } from '@/lib/admin/datetime'
 import { HEARTBEAT_INTERVAL_MS, ONLINE_THRESHOLD_SECONDS } from '@/lib/presence/shared'
 
 // Protected by middleware.ts (/admin/:path*). Always rendered fresh.
@@ -23,8 +24,16 @@ const HEARTBEAT_ENABLED = process.env.NEXT_PUBLIC_PRESENCE_ENABLED === 'true'
 
 const TEAM_LABEL: Record<string, string> = { red: 'אדום', blue: 'כחול' }
 
-function timeOf(iso: string): string {
-  return new Date(iso).toLocaleTimeString('he-IL', { timeStyle: 'short', timeZone: 'Asia/Jerusalem' })
+/** Oldest open connection: date on the first line, time on the second (Israel time). */
+function ConnectedSince({ iso }: { iso: string }) {
+  const dt = jerusalemDateTime(iso)
+  if (!dt) return <span className="text-ink-faint">—</span>
+  return (
+    <time dateTime={iso} className="inline-flex flex-col items-end leading-tight whitespace-nowrap" dir="ltr">
+      <span>{dt.date}</span>
+      <span className="text-ink-faint">{dt.time}</span>
+    </time>
+  )
 }
 
 function Stat({ label, m, hint }: { label: string; m: Metric; hint?: string }) {
@@ -159,7 +168,7 @@ export default async function AdminLivePage() {
                         </td>
                         <td className="p-2.5 tabular-nums">{room.red_remaining} / {room.blue_remaining}</td>
                         <td className="p-2.5 tabular-nums">≈ {room.tabs}</td>
-                        <td className="p-2.5 tabular-nums text-ink-soft">{timeOf(room.connected_since)}</td>
+                        <td className="p-2.5 tabular-nums text-ink-soft"><ConnectedSince iso={room.connected_since} /></td>
                       </tr>
                     ))}
                   </tbody>
