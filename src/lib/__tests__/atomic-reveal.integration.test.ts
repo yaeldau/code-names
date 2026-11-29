@@ -418,3 +418,139 @@ describePre014('A4 — database without migration 014', () => {
     await service.from('games').delete().eq('code', data.code)
   })
 })
+
+// ── Lost responses, retries, rollback (added for the production-rollout checks) ──
+describeIntegration('A4 — lost responses, automatic retry and rollback safety', () => {
+  let anon: SupabaseClient
+  let service: SupabaseClient
+  const codes: string[] = []
+  beforeAll(() => {
+    anon = createClient(url, anonKey, { auth: { persistSession: false } })
+    service = createClient(url, serviceKey, { auth: { persistSession: false } })
+  })
+  afterAll(async () => { if (codes.length) await service.from('games').delete().in('code', codes) })
+
+  async function newGame() {
+    const { data, error } = await anon.rpc('create_game', { p_words: TYPES.map((_, i) => `w${i}`), p_types: TYPES })
+    if (error) throw error
+    codes.push(data.code)
+    const { data: g } = await service.from('games').select('id').eq('code', data.code).single()
+    const { data: cards } = await service.from('cards').select('id, type').eq('game_id', g!.id)
+    const of = (t: CardType) => cards!.filter((c) => c.type === t).map((c) => c.id)
+    return { id: g!.id as string, red: of('red'), blue: of('blue'), neutral: of('neutral'), assassin: of('assassin')[0] }
+  }
+  const row = async (id: string) =>
+    (await service.from('games').select('status, current_team, red_remaining, blue_remaining, winner, version, turn_number').eq('id', id).single()).data!
+  const isRpc = (input: RequestInfo | URL) => String(input instanceof Request ? input.url : input).includes('/rpc/')
+
+  /** A client whose first RPC response is lost AFTER the server processed it. */
+  function responseLostOnce() {
+    let armed = true
+    const lossy: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init)
+      if (armed && isRpc(input)) { armed = false; await res.text(); throw new TypeError('Failed to fetch (response lost)') }
+      return res
+    }
+    return createClient(url, anonKey, { auth: { persistSession: false }, global: { fetch: lossy } })
+  }
+
+  it('reveal: response lost → automatic retry → reported revealed, applied exactly once (one version, one turn change)', async () => {
+    const { revealCardAtomic } = await import('@/lib/game-writes')
+    const { decideReveal } = await import('@/lib/game-sync')
+    const g = await newGame()
+    const before = await row(g.id)
+    const out = await revealCardAtomic(responseLostOnce(), g.id, g.neutral[0], before.turn_number, 50)
+    expect(out).toMatchObject({ kind: 'done', result: 'already_revealed', card: { revealed: true } })
+    expect(decideReveal(out)).toEqual({ cardRevealed: true, resync: true, notify: false })
+    const after = await row(g.id)
+    expect(after.version).toBe(before.version + 1)
+    expect(after.turn_number).toBe(before.turn_number + 1)
+    expect(after.current_team).toBe('blue')
+  })
+
+  it('winning reveal (assassin): response lost → retry answers not_active with the card revealed — treated as success', async () => {
+    const { revealCardAtomic } = await import('@/lib/game-writes')
+    const { decideReveal } = await import('@/lib/game-sync')
+    const g = await newGame()
+    const before = await row(g.id)
+    const out = await revealCardAtomic(responseLostOnce(), g.id, g.assassin, before.turn_number, 50)
+    expect(out).toMatchObject({ kind: 'done', result: 'not_active', card: { revealed: true, type: 'assassin' }, game: { status: 'finished', winner: 'blue' } })
+    expect(decideReveal(out).notify).toBe(false)
+    expect((await row(g.id)).version).toBe(before.version + 1)
+  })
+
+  it('end turn: response lost → retry answers stale_turn one turn later — intent fulfilled, no second transition', async () => {
+    const { endTurnAtomic } = await import('@/lib/game-writes')
+    const { decideEndTurn } = await import('@/lib/game-sync')
+    const g = await newGame()
+    const before = await row(g.id)
+    const out = await endTurnAtomic(responseLostOnce(), g.id, before.turn_number, 50)
+    expect(out).toMatchObject({ kind: 'done', result: 'stale_turn', game: { turn_number: before.turn_number + 1, current_team: 'blue' } })
+    expect(decideEndTurn(out, before.turn_number)).toEqual({ resync: true, notify: false })
+    const after = await row(g.id)
+    expect(after.turn_number).toBe(before.turn_number + 1)
+    expect(after.version).toBe(before.version + 1)
+  })
+
+  it('a retry can never apply to a later turn: the first attempt never arrived, the turn ended meanwhile → stale_turn, card untouched', async () => {
+    const { revealCardAtomic } = await import('@/lib/game-writes')
+    const g = await newGame()
+    const before = await row(g.id)
+    let first = true
+    const neverArrives: typeof fetch = async (input, init) => {
+      if (first && isRpc(input)) {
+        first = false
+        // Another device ends the turn while our request is lost in transit.
+        await anon.rpc('end_turn_atomic', { p_game_id: g.id, p_turn_number: before.turn_number })
+        throw new TypeError('Failed to fetch')
+      }
+      return fetch(input, init)
+    }
+    const client = createClient(url, anonKey, { auth: { persistSession: false }, global: { fetch: neverArrives } })
+    const out = await revealCardAtomic(client, g.id, g.red[0], before.turn_number, 50)
+    expect(out).toMatchObject({ kind: 'done', result: 'stale_turn', card: { revealed: false, type: null } })
+    const after = await row(g.id)
+    expect(after).toMatchObject({ red_remaining: 9, current_team: 'blue', turn_number: before.turn_number + 1 })
+  })
+
+  it('an older RPC answer can never overwrite a newer one (real answers, merge by version)', async () => {
+    const { mergeAuthoritative } = await import('@/lib/game-sync')
+    const g = await newGame()
+    const r1 = (await anon.rpc('reveal_card_atomic', { p_game_id: g.id, p_card_id: g.red[0], p_turn_number: 0 })).data
+    const r2 = (await anon.rpc('reveal_card_atomic', { p_game_id: g.id, p_card_id: g.neutral[0], p_turn_number: 0 })).data
+    const { data: full } = await service.from('games').select('*').eq('id', g.id).single()
+    const shownAfterR2 = { ...full!, ...r2.game }
+    expect(mergeAuthoritative(shownAfterR2, r1.game, r2.game.version)).toBeNull()
+    expect(mergeAuthoritative({ ...full!, ...r1.game }, r2.game, r1.game.version)?.game.current_team).toBe('blue')
+  })
+
+  itDocker('rollback while the column stays: client falls back to legacy writes; re-applying 014 later is safe', async () => {
+    const { revealCardAtomic, endTurnAtomic } = await import('@/lib/game-writes')
+    const fs = await import('node:fs')
+    const g = await newGame()
+    psql(fs.readFileSync('supabase/rollbacks/014_atomic_reveal_rollback.sql', 'utf8'))
+    try {
+      await sleep(1_500) // PostgREST schema reload
+      expect(psql(`SELECT count(*) FROM information_schema.columns WHERE table_name='games' AND column_name='turn_number'`)).toBe('1')
+      expect(psql(`SELECT count(*) FROM pg_proc WHERE proname IN ('reveal_card_atomic','end_turn_atomic','game_card_state','game_public_state','games_turn_number_guard')`)).toBe('0')
+      expect(psql(`SELECT count(*) FROM pg_trigger WHERE tgname='games_turn_number_trigger'`)).toBe('0')
+      // New client: missing RPC → 'unavailable' (the only case that switches to legacy writes).
+      expect(await revealCardAtomic(anon, g.id, g.red[0], 0, 0)).toEqual({ kind: 'unavailable' })
+      expect(await endTurnAtomic(anon, g.id, 0, 0)).toEqual({ kind: 'unavailable' })
+      // Legacy writes keep working; turn_number simply stops changing.
+      await anon.from('cards').update({ revealed: true }).eq('id', g.red[0])
+      await anon.from('games').update({ red_remaining: 8, current_team: 'blue' }).eq('id', g.id)
+      expect(await row(g.id)).toMatchObject({ red_remaining: 8, current_team: 'blue', turn_number: 0 })
+    } finally {
+      // Re-apply 014 (twice: it must be idempotent).
+      const mig = fs.readFileSync('supabase/migrations/014_atomic_reveal.sql', 'utf8')
+      psql(mig)
+      psql(mig)
+      await sleep(1_500)
+    }
+    // After re-applying: the RPCs work against the column's current value; the trigger is back.
+    const r = (await anon.rpc('end_turn_atomic', { p_game_id: g.id, p_turn_number: 0 })).data
+    expect(r).toMatchObject({ result: 'ended', game: { current_team: 'red', turn_number: 1 } })
+    expect(psql(`SELECT count(*) FROM pg_trigger WHERE tgname='games_turn_number_trigger'`)).toBe('1')
+  })
+})

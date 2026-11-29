@@ -79,6 +79,18 @@ describe('calling the RPCs: one retry, only after a transport failure', () => {
       expect(rpc).toHaveBeenCalledTimes(1)
     }
   })
+  it('temporary server problems never count as "migration missing" (no silent switch to legacy writes)', async () => {
+    for (const r of [
+      { data: null, error: { code: 'PGRST002', message: 'schema cache not loaded' }, status: 503 },
+      { data: null, error: { message: 'Not Found' }, status: 404 }, // e.g. a proxy 404 without a PostgREST code
+      { data: null, error: { code: '57014', message: 'statement timeout' }, status: 500 },
+      { data: null, error: { code: '40P01', message: 'deadlock detected' }, status: 409 },
+    ]) {
+      const { client } = fakeClient([r, r])
+      const out = await revealCardAtomic(client, GAME, CARD, 2, 0)
+      expect(out.kind, JSON.stringify(r)).toBe('failed')
+    }
+  })
   it('a definite rejection (e.g. invalid request) is not retried', async () => {
     const { client, rpc } = fakeClient([{ data: null, error: { code: '22023', message: 'invalid request' }, status: 400 }])
     expect((await revealCardAtomic(client, GAME, CARD, 2, 0)).kind).toBe('failed')
