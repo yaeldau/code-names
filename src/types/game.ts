@@ -12,6 +12,12 @@ export interface Game {
   winner: Team | null
   spymaster_token: string
   version: number
+  /**
+   * Identifies the current turn (migration 014): bumped by a trigger whenever
+   * current_team changes. Absent on databases without 014 — the client then
+   * uses the legacy direct writes.
+   */
+  turn_number?: number
   created_at: string
   next_game_code: string | null
   next_game_spymaster_token: string | null
