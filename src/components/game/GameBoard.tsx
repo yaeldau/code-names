@@ -17,7 +17,18 @@ import {
   sortClues,
   type ResyncScheduler,
 } from '@/lib/game-resync'
-import { saveEndTurn, saveReveal, type EndTurnOutcome, type RevealOutcome } from '@/lib/game-writes'
+import {
+  endTurnAtomic,
+  revealCardAtomic,
+  saveEndTurn,
+  saveReveal,
+  type AtomicGameState,
+  type EndTurnOutcome,
+  type EndTurnOutcomeAtomic,
+  type RevealOutcome,
+  type RevealOutcomeAtomic,
+} from '@/lib/game-writes'
+import { decideEndTurn, decideReveal, hasTurnIdentity, mergeAuthoritative, optimisticTurnNumber } from '@/lib/game-sync'
 import { pickActiveClue } from '@/lib/clue-submit'
 import type { Card, Clue, Game, Team } from '@/types/game'
 
@@ -41,6 +52,8 @@ const HIDDEN_RESYNC_THRESHOLD_MS = 3_000
 const NOTICE_DURATION_MS = 6_000
 const ACTION_FAILED_NOTICE = 'הפעולה לא נשמרה. הלוח עודכן לפי המצב העדכני.'
 const RESYNC_FAILED_NOTICE = 'בעיית חיבור — אם הלוח לא מתעדכן, רעננו את הדף.'
+// A card event whose games event hasn't arrived after this long triggers a resync.
+const MISSING_GAME_EVENT_MS = 2_000
 
 export default function GameBoard({ initialGame, initialCards, initialClues, isSpymaster }: GameBoardProps) {
   const [game, setGame] = useState<Game>(initialGame)
@@ -91,6 +104,12 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
 
   // Supabase channel ref — needed to send broadcasts from outside the useEffect
   const channelRef = useRef<RealtimeChannel | null>(null)
+
+  // A4: atomic RPCs (migration 014). Off for this page load if the database
+  // lacks them; the legacy direct writes are used instead.
+  const atomicUnavailable = useRef(false)
+  const missingGameEventTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (missingGameEventTimer.current) clearTimeout(missingGameEventTimer.current) }, [])
 
   // Clear the active clue and guess tracker whenever the turn changes
   const prevTeam = useRef(initialGame.current_team)
@@ -250,11 +269,19 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
             prev.map((c) => (c.id === newCard.id ? { ...c, ...newCard } : c))
           )
 
+          // Score and turn come only from the authoritative games event (A4).
+          // Deriving them here from local state double-applied a reveal when the
+          // games event arrived first (the two events can come in either order),
+          // and a stale local state then leaked into the next write. The games
+          // row changes in the same transaction, so its event follows at once;
+          // if it never comes, re-read the authoritative state.
           if (newCard.revealed && !wasAlreadyRevealed && g.status !== 'finished') {
-            const updates = deriveGameUpdates(g, newCard)
-            if (Object.keys(updates).length > 0) {
-              setGame((prev) => ({ ...prev, ...updates }))
-            }
+            const versionAtCard = appliedVersion.current
+            if (missingGameEventTimer.current) clearTimeout(missingGameEventTimer.current)
+            missingGameEventTimer.current = setTimeout(() => {
+              missingGameEventTimer.current = null
+              if (appliedVersion.current === versionAtCard) schedulerRef.current?.request('missing-game-event')
+            }, MISSING_GAME_EVENT_MS)
           }
         }
       )
@@ -357,26 +384,46 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
 
     setHasGuessedThisTurn(true)
 
+    // Optimistic: flip the card and apply the expected score/turn at once.
+    // With A4 the turn identity moves with it (locally only), so a follow-up
+    // action from this client targets the turn it is now showing.
+    const useAtomic = hasTurnIdentity(game) && !atomicUnavailable.current
+    const sentTurn = game.turn_number
     setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, revealed: true } : c)))
     const updates = deriveGameUpdates(game, card)
     const hasGameUpdates = Object.keys(updates).length > 0
     if (hasGameUpdates) {
-      setGame((prev) => ({ ...prev, ...updates }))
-      pendingClicks.current += 1
+      const turn = optimisticTurnNumber(game, updates)
+      setGame((prev) => ({ ...prev, ...updates, ...(turn !== undefined ? { turn_number: turn } : {}) }))
+      if (!useAtomic) pendingClicks.current += 1
     }
 
     pendingReveals.current.add(cardId)
     pendingActions.current += 1
     actionEpoch.current += 1
 
+    let atomic: RevealOutcomeAtomic | null = null
     // Detects writes that RLS silently filtered out (e.g. the game was just
     // finished by another player) as well as errors — see lib/game-writes.ts.
     let outcome: RevealOutcome = { saved: false, cardSaved: false, gameWriteFailed: hasGameUpdates, details: [] }
     try {
-      outcome = await saveReveal(supabase, game.id, cardId, updates)
+      if (useAtomic && sentTurn !== undefined) {
+        atomic = await revealCardAtomic(supabase, game.id, cardId, sentTurn)
+        if (atomic.kind === 'unavailable') {
+          atomicUnavailable.current = true // no migration 014 here: legacy writes for this page load
+          atomic = null
+          if (hasGameUpdates) pendingClicks.current += 1
+        }
+      }
+      if (!atomic) outcome = await saveReveal(supabase, game.id, cardId, updates)
     } finally {
       pendingReveals.current.delete(cardId)
       pendingActions.current -= 1
+    }
+
+    if (atomic) {
+      applyRevealOutcome(cardId, atomic)
+      return
     }
 
     // No Realtime echo will come for a games write that didn't land, so it
@@ -398,20 +445,73 @@ export default function GameBoard({ initialGame, initialCards, initialClues, isS
     }
   }
 
+  /** A4: apply the server's answer to a reveal — never older than what is shown. */
+  function applyRevealOutcome(cardId: string, outcome: RevealOutcomeAtomic) {
+    const decision = decideReveal(outcome)
+    if (outcome.kind === 'done') {
+      if (decision.cardRevealed) {
+        confirmedRevealed.current.add(cardId)
+      } else if (!confirmedRevealed.current.has(cardId)) {
+        // Not revealed on the server (stale turn, game over, ambiguous): undo the flip now.
+        setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, revealed: false } : c)))
+      }
+      applyAuthoritativeGame(outcome.game)
+      if (outcome.result !== 'revealed') console.warn(`[game] reveal answered ${outcome.result}`)
+    } else {
+      console.error('[game] card reveal failed', (outcome as { details?: unknown }).details)
+    }
+    afterAction({ resync: decision.resync, notify: decision.notify })
+  }
+
+  /** Merges an RPC's authoritative game state only if it is newer than what is applied. */
+  function applyAuthoritativeGame(incoming: AtomicGameState) {
+    const merged = mergeAuthoritative(stateRef.current.game, incoming, appliedVersion.current)
+    if (!merged) return
+    appliedVersion.current = merged.appliedVersion
+    // Treated like a Realtime update so an A1 resync never overwrites it with older state.
+    realtimeSeq.current += 1
+    setRenderedRealtimeSeq(realtimeSeq.current)
+    stateRef.current = { ...stateRef.current, game: merged.game }
+    setGame(merged.game)
+  }
+
   async function handleEndTurn() {
     if (game.status !== 'active' || endTurnPending) return
     const nextTeam: Team = game.current_team === 'red' ? 'blue' : 'red'
-    setGame((prev) => ({ ...prev, current_team: nextTeam }))
+    const useAtomic = hasTurnIdentity(game) && !atomicUnavailable.current
+    const sentTurn = game.turn_number
+    setGame((prev) => ({
+      ...prev,
+      current_team: nextTeam,
+      ...(useAtomic && typeof prev.turn_number === 'number' ? { turn_number: prev.turn_number + 1 } : {}),
+    }))
     setEndTurnPending(true)
     pendingActions.current += 1
     actionEpoch.current += 1
 
+    let atomic: EndTurnOutcomeAtomic | null = null
     let outcome: EndTurnOutcome = { saved: false, details: null }
     try {
-      outcome = await saveEndTurn(supabase, game.id, nextTeam)
+      if (useAtomic && sentTurn !== undefined) {
+        atomic = await endTurnAtomic(supabase, game.id, sentTurn)
+        if (atomic.kind === 'unavailable') { atomicUnavailable.current = true; atomic = null }
+      }
+      if (!atomic) outcome = await saveEndTurn(supabase, game.id, nextTeam)
     } finally {
       pendingActions.current -= 1
       setEndTurnPending(false)
+    }
+
+    if (atomic && sentTurn !== undefined) {
+      const decision = decideEndTurn(atomic, sentTurn)
+      if (atomic.kind === 'done') {
+        applyAuthoritativeGame(atomic.game)
+        if (atomic.result !== 'ended') console.warn(`[game] end turn answered ${atomic.result}`)
+      } else {
+        console.error('[game] end turn failed', (atomic as { details?: unknown }).details)
+      }
+      afterAction(decision)
+      return
     }
 
     if (!outcome.saved) console.error('[game] end turn was not saved', outcome.details)

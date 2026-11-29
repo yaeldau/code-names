@@ -96,9 +96,9 @@ supabase/migrations/
 `GameBoard` subscribes to `postgres_changes` for `games`, `cards`, and `clues`. The subscription is set up in a single `useEffect` on `game.id`.
 
 ### Optimistic updates + deduplication
-Card reveals are applied optimistically in `handleReveal` before the server responds. To prevent double-application when the Realtime event arrives:
-- The local clicker increments `pendingClicks.current` before the server call
-- The `games` realtime handler decrements it and skips if still > 0
+Card reveals are applied optimistically in `handleReveal` before the server responds.
+- **A4 (migration 014):** reveals and end turns go through `reveal_card_atomic` / `end_turn_atomic` — one transaction each, game row locked, counts and winner derived from the cards, actions for an earlier turn rejected via `games.turn_number` (trigger-maintained). The RPC answer carries the authoritative game state; it is applied only if its `version` is newer than what is shown (`src/lib/game-sync.ts`). Without migration 014 (no `turn_number`, or the RPC missing) the client falls back to the legacy direct writes below for that page load.
+- Legacy path: the local clicker increments `pendingClicks.current` before the server call; the `games` realtime handler decrements it and skips if still > 0.
 - `game.version` (auto-incremented by DB trigger on every UPDATE) is used to drop duplicate/out-of-order events: `if (newGame.version <= appliedVersion.current) return`
 
 ### Spymaster via URL token
@@ -111,8 +111,8 @@ Read-only internal game inspector — full game history plus a detail view (card
 
 **`active` means "not formally finished," not "currently being played."** Every game is created with `status = 'active'` (the `waiting` enum value exists in the schema but no code path ever sets it — 0 real games have it). A game only leaves `active` when a win condition fires. Empirically, the large majority of `active` games in production have zero revealed cards and zero clues — they were opened and abandoned, never played. Don't build UI copy or logic that assumes `active` implies live activity; there is currently no `last_activity_at` or similar signal for that (a real "is this being played right now" feature would need one).
 
-### Game state derivation from card events
-For non-clickers, game state changes (turn switch, win condition) are derived directly from the `cards` realtime event inside `deriveGameUpdates()`. This keeps the card flip and turn indicator atomic. The `games` realtime event is a fallback/authoritative sync.
+### Score and turn come from the games event (A4)
+For non-clickers, the `cards` realtime event only flips the card; score, turn and win come from the `games` event. (Deriving them from the card event double-applied a reveal when the games event arrived first — the two can arrive in either order — and the stale result then leaked into the next write.) An atomic reveal changes both rows in one transaction, so the games event follows within ~0.1 ms (measured locally); if it never arrives within 2 s, an A1 resync is requested. The clicker still applies `deriveGameUpdates()` optimistically.
 
 ## Database
 

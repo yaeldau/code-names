@@ -14,6 +14,7 @@ export type Database = {
           winner: Team | null
           spymaster_token: string
           version: number
+          turn_number?: number
           created_at: string
           next_game_code: string | null
           next_game_spymaster_token: string | null
