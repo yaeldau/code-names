@@ -3,16 +3,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { freshness } from '@/lib/admin/live'
+import { refreshTickAction } from '@/lib/admin/refresh'
 
-/** Auto-refresh stops after this long without any interaction with the page. */
-export const IDLE_PAUSE_MS = 15 * 60_000
 
 /**
  * Re-renders the (server-rendered) live dashboard every `intervalMs` while the
  * tab is visible, and shows how old the data on screen is. If refreshes stop
  * succeeding, the age keeps growing and a "stale" warning appears — the numbers
  * are never silently presented as current. The only client component in the
- * admin area; it receives no analytics data, just the snapshot timestamp.
+ * admin area; it receives no dashboard data, just the snapshot timestamp.
  *
  * Every refresh is a server render (a billed serverless invocation), so a
  * dashboard left open and untouched pauses itself after IDLE_PAUSE_MS; any
@@ -33,9 +32,12 @@ export default function AutoRefresh({ generatedAt, intervalMs = 15_000 }: { gene
     }
     const tick = setInterval(() => setNow(Date.now()), 1_000)
     const refresh = setInterval(() => {
-      if (document.visibilityState !== 'visible' || idleRef.current) return
-      if (Date.now() - lastActivity.current > IDLE_PAUSE_MS) { markIdle(true); return }
-      router.refresh()
+      const action = refreshTickAction({
+        visible: document.visibilityState === 'visible', idle: idleRef.current,
+        lastActivityMs: lastActivity.current, nowMs: Date.now(),
+      })
+      if (action === 'go-idle') markIdle(true)
+      else if (action === 'refresh') router.refresh()
     }, intervalMs)
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return

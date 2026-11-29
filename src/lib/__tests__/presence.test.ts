@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { classifyPath, parsePresencePayload, HEARTBEAT_INTERVAL_MS, ONLINE_THRESHOLD_SECONDS, type PresencePayload } from '@/lib/presence/shared'
+import { classifyPath, parsePresencePayload, HEARTBEAT_INTERVAL_MS, ONLINE_THRESHOLD_SECONDS, RETURN_FROM_GAME_DELAY_MS, type PresencePayload } from '@/lib/presence/shared'
 import { ipBucket, presenceSecretConfigured } from '@/lib/presence/ip-bucket'
 import { createPresenceController, MAX_BACKOFF_MS } from '@/lib/presence/client'
 import { freshness, parseLiveSnapshot } from '@/lib/admin/live'
@@ -117,22 +117,22 @@ describe('presence controller', () => {
     expect(h.sent.every((p) => p.tabId === TAB && p.page === 'home')).toBe(true)
   })
 
-  it('route changes beat promptly (coalesced) with the new game', async () => {
+  it('route changes between non-game pages beat promptly (coalesced)', async () => {
     const h = harness()
     h.c.setPath('/')
     await vi.advanceTimersByTimeAsync(300)
-    h.c.setPath('/game/AAAAAA')
-    h.c.setPath('/game/BBBBBB') // fast double navigation → one beat
+    h.c.setPath('/how-to-play')
+    h.c.setPath('/privacy') // fast double navigation → one beat
     await vi.advanceTimersByTimeAsync(300)
-    expect(h.sent.map((p) => p.gameCode)).toEqual([null, 'BBBBBB'])
-    h.c.setPath('/game/BBBBBB') // same path: nothing
+    expect(h.sent.map((p) => p.page)).toEqual(['home', 'other'])
+    h.c.setPath('/privacy') // same path: nothing
     await vi.advanceTimersByTimeAsync(300)
     expect(h.sent).toHaveLength(2)
   })
 
   it('hidden tab: one invisible beat, then silence; visible again: immediate beat', async () => {
     const h = harness()
-    h.c.setPath('/game/AAAAAA')
+    h.c.setPath('/how-to-play')
     await vi.advanceTimersByTimeAsync(300)
     h.c.setVisible(false)
     await vi.advanceTimersByTimeAsync(0)
@@ -142,12 +142,12 @@ describe('presence controller', () => {
     expect(h.sent).toHaveLength(n)
     h.c.setVisible(true)
     await vi.advanceTimersByTimeAsync(0)
-    expect(h.sent.at(-1)).toMatchObject({ visible: true, gameCode: 'AAAAAA' })
+    expect(h.sent.at(-1)).toMatchObject({ visible: true, page: 'how_to_play' })
     await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS)
     expect(h.sent).toHaveLength(n + 2)
   })
 
-  it('transient server errors back off exponentially (45, 45, 90, 180 … ≤ 10 min) and recover to the normal cadence', async () => {
+  it('transient server errors back off exponentially (90, 90, 180, 360 … ≤ 10 min) and recover to the normal cadence', async () => {
     const h = harness({ status: 503 })
     h.c.setPath('/')
     await vi.advanceTimersByTimeAsync(300)
@@ -158,7 +158,7 @@ describe('presence controller', () => {
     expect(h.sent).toHaveLength(2)
     await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS)
     expect(h.sent).toHaveLength(3)
-    // A one-hour outage costs a bounded number of requests (backoff caps at 10 min), not 80.
+    // A one-hour outage costs a bounded number of requests (backoff caps at 10 min), not 40.
     await vi.advanceTimersByTimeAsync(60 * 60_000)
     expect(h.sent.length).toBeLessThan(13)
     expect(h.c.disabled).toBe(false)
@@ -169,7 +169,7 @@ describe('presence controller', () => {
     expect(h.sent).toHaveLength(n + 1)
   })
 
-  it('a single lost beat never takes the tab offline: the retry comes within the 120 s window', async () => {
+  it('a single lost beat never takes the tab offline: the retry comes within the 210 s window', async () => {
     const h = harness()
     h.c.setPath('/')
     await vi.advanceTimersByTimeAsync(300)
@@ -207,10 +207,10 @@ describe('presence controller', () => {
 
   it('pagehide sends a best-effort leave beacon and stops the timer', async () => {
     const h = harness()
-    h.c.setPath('/game/AAAAAA')
+    h.c.setPath('/')
     await vi.advanceTimersByTimeAsync(300)
     h.c.pageHide()
-    expect(h.beacons).toEqual([{ tabId: TAB, page: 'game', gameCode: 'AAAAAA', visible: true, leave: true }])
+    expect(h.beacons).toEqual([{ tabId: TAB, page: 'home', gameCode: null, visible: true, leave: true }])
     await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3)
     expect(h.sent).toHaveLength(1)
   })
@@ -236,13 +236,13 @@ describe('presence controller', () => {
     await vi.advanceTimersByTimeAsync(300)
     c.online(); c.online()
     await vi.advanceTimersByTimeAsync(0)
-    c.setPath('/game/AAAAAA')
+    c.setPath('/how-to-play')
     await vi.advanceTimersByTimeAsync(300)
     expect(sent).toHaveLength(1)
     release(200)
     await vi.advanceTimersByTimeAsync(0)
     expect(sent).toHaveLength(2)
-    expect(sent[1].gameCode).toBe('AAAAAA')
+    expect(sent[1].page).toBe('how_to_play')
   })
 
   it('starting hidden (background tab) still records one beat, marked invisible', async () => {
@@ -250,6 +250,162 @@ describe('presence controller', () => {
     h.c.setPath('/')
     await vi.advanceTimersByTimeAsync(300 + HEARTBEAT_INTERVAL_MS * 3)
     expect(h.sent).toEqual([{ tabId: TAB, page: 'home', gameCode: null, visible: false }])
+  })
+})
+
+describe('hybrid presence: game pages never report; navigation between both mechanisms', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+  const leaves = (h: ReturnType<typeof harness>) => h.sent.filter((p) => p.leave)
+  const beats = (h: ReturnType<typeof harness>) => h.sent.filter((p) => !p.leave)
+
+  it('a game page sends nothing and runs no timer — through visibility, online, bfcache and close', async () => {
+    const h = harness()
+    h.c.setPath('/game/AAAAAA')
+    expect(vi.getTimerCount()).toBe(0)
+    h.c.setVisible(false); h.c.setVisible(true); h.c.online(); h.c.pageShow(); h.c.pageHide()
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 20)
+    expect(h.sent).toEqual([])
+    expect(h.beacons).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('a tab opened hidden on a game page (background tab from a shared link) sends nothing', async () => {
+    const h = harness({ visible: false })
+    h.c.setPath('/game/AAAAAA')
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 5)
+    expect(h.sent).toEqual([])
+  })
+
+  it('non-game → game: one leave, then silence (no double counting with the passive room count)', async () => {
+    const h = harness()
+    h.c.setPath('/')
+    await vi.advanceTimersByTimeAsync(300)
+    h.c.setPath('/game/AAAAAA')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(leaves(h)).toEqual([{ tabId: TAB, page: 'home', gameCode: null, visible: true, leave: true }])
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 10)
+    expect(beats(h)).toHaveLength(1)
+    expect(h.sent.every((p) => p.page !== 'game')).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('creating a game straight from the home page before its first beat: no beat, no leave at all', async () => {
+    const h = harness()
+    h.c.setPath('/')
+    await vi.advanceTimersByTimeAsync(100) // < coalescing window
+    h.c.setPath('/game/AAAAAA')
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3)
+    expect(h.sent).toEqual([])
+  })
+
+  it('game → non-game: the first beat waits for the game subscription to clear (15 s); nothing bypasses the delay', async () => {
+    const h = harness()
+    h.c.setPath('/game/AAAAAA')
+    await vi.advanceTimersByTimeAsync(5_000)
+    h.c.setPath('/')
+    await vi.advanceTimersByTimeAsync(1_000)
+    h.c.online(); h.c.pageShow(); h.c.setVisible(false); h.c.setVisible(true)
+    await vi.advanceTimersByTimeAsync(RETURN_FROM_GAME_DELAY_MS - 2_000)
+    expect(h.sent).toEqual([])
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(beats(h)).toHaveLength(1)
+    expect(h.sent[0]).toMatchObject({ page: 'home', visible: true })
+  })
+
+  it('returning to a game during that delay cancels the pending beat — nothing is sent from the game page', async () => {
+    const h = harness()
+    h.c.setPath('/game/AAAAAA')
+    h.c.setPath('/')
+    await vi.advanceTimersByTimeAsync(RETURN_FROM_GAME_DELAY_MS - 1_000)
+    h.c.setPath('/game/BBBBBB')
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 5)
+    expect(h.sent).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('rapid back/forward between home and games costs at most one beat + one leave per real stay', async () => {
+    const h = harness()
+    for (let i = 0; i < 10; i++) { h.c.setPath('/'); h.c.setPath(`/game/AAAAA${i % 2}`) }
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3)
+    expect(h.sent).toEqual([])
+    h.c.setPath('/') // a real stay on the home page
+    await vi.advanceTimersByTimeAsync(RETURN_FROM_GAME_DELAY_MS + 300)
+    h.c.setPath('/game/AAAAA1')
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3)
+    expect(beats(h)).toHaveLength(1)
+    expect(leaves(h)).toHaveLength(1)
+  })
+
+  it('a beat in flight while the tab enters a game never schedules a follow-up', async () => {
+    let release!: (s: number) => void
+    const sent: PresencePayload[] = []
+    const c = createPresenceController({
+      tabId: TAB, initiallyVisible: true,
+      transport: { send: (p) => { sent.push(p); return p.leave ? Promise.resolve(200) : new Promise((r) => { release = r }) }, beacon: () => {} },
+    })
+    c.setPath('/')
+    await vi.advanceTimersByTimeAsync(300)
+    c.setPath('/game/AAAAAA') // leave goes out while the beat is still pending
+    release(200)
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 5)
+    expect(sent.map((p) => (p.leave ? 'leave' : p.page))).toEqual(['home', 'leave'])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('a failed leave is not retried (the row simply expires after the threshold)', async () => {
+    const h = harness()
+    h.c.setPath('/')
+    await vi.advanceTimersByTimeAsync(300)
+    h.setStatus(0)
+    h.c.setPath('/game/AAAAAA')
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 10)
+    expect(leaves(h)).toHaveLength(1)
+    expect(h.sent).toHaveLength(2)
+  })
+
+  it('back/forward cache: leave on pagehide, resume on restore', async () => {
+    const h = harness()
+    h.c.setPath('/')
+    await vi.advanceTimersByTimeAsync(300)
+    h.c.pageHide()
+    expect(h.beacons).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3)
+    h.c.pageShow()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(beats(h)).toHaveLength(2)
+  })
+
+  it('never more than one pending timer, whatever happens', async () => {
+    const h = harness()
+    h.c.setPath('/')
+    for (let i = 0; i < 50; i++) {
+      h.c.online(); h.c.pageShow(); h.c.setVisible(false); h.c.setVisible(true); h.c.setPath(i % 2 ? '/how-to-play' : '/')
+      expect(vi.getTimerCount()).toBeLessThanOrEqual(1)
+    }
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS)
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(1)
+  })
+
+  it('timings: one lost beat stays within the online threshold; the return delay outlasts the measured passive cleanup (≤13 s)', () => {
+    expect(2 * HEARTBEAT_INTERVAL_MS).toBeLessThan(ONLINE_THRESHOLD_SECONDS * 1000)
+    expect(HEARTBEAT_INTERVAL_MS).toBe(90_000)
+    expect(ONLINE_THRESHOLD_SECONDS).toBe(210)
+    expect(RETURN_FROM_GAME_DELAY_MS).toBeGreaterThan(13_000)
+  })
+})
+
+describe('server: game-page heartbeats are rejected before any database work', () => {
+  it('400, and the database is never called', async () => {
+    const rpc = vi.fn()
+    for (const body of [
+      { tabId: TAB, page: 'game', gameCode: 'AB12CD', visible: true },
+      { tabId: TAB, page: 'game', gameCode: 'AB12CD', visible: true, leave: true },
+    ]) {
+      const r = await handleHeartbeat({ service: { rpc } as never, rawBody: JSON.stringify(body), ipBucket: 'x'.repeat(64) })
+      expect(r).toEqual({ status: 400, body: { error: 'game_pages_not_tracked' } })
+    }
+    expect(rpc).not.toHaveBeenCalled()
   })
 })
 
